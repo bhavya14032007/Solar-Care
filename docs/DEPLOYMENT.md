@@ -32,7 +32,8 @@ If initializing Git at the root `Solar Care` folder, note that `solarcare-mobile
 | `SUPABASE_ANON_KEY` | Supabase public anon key. |
 | `SUPABASE_SERVICE_ROLE_KEY` | Server-side key for Supabase Storage photo uploads (persistent across Render container restarts). |
 | `SUPABASE_JWT_SECRET` | Supabase JWT secret (if using HS256; JWKS `RS256`/`ES256` uses `SUPABASE_URL`). |
-| `GEMINI_API_KEY` | Server-side Google Gemini API key for visual diagnostics & assistant chat. |
+| `GEMINI_API_KEY` | Primary server-side Google Gemini API key (or comma-separated keys) for visual diagnostics & assistant chat. Keep secrets in Render only—never commit them to GitHub. |
+| `GEMINI_API_KEYS` | Optional comma-separated fallback queue of backup Gemini API keys (`key2,key3,...`). You can also define `GEMINI_API_KEY_1`..`GEMINI_API_KEY_20`. |
 | `ALLOW_DEMO_AUTH` | Set to `True` only while Supabase keys are left blank so seeded demo accounts work cleanly; automatically overridden whenever `SUPABASE_URL` or `SUPABASE_JWT_SECRET` is configured. |
 
 ### 4. Configure Supabase Auth Redirect URLs (Required for Verification Emails)

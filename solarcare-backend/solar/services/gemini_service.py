@@ -3,6 +3,9 @@
 import base64
 import json
 import logging
+import os
+import threading
+import time
 import requests
 from django.conf import settings
 
@@ -16,24 +19,139 @@ VISUAL_INSPECTION_DISCLAIMER = (
     "It does not confirm internal electrical faults, microcracks or electrical safety."
 )
 
+_KEY_POOL_LOCK = threading.Lock()
+_KEY_COOLDOWN_UNTIL: dict[str, float] = {}
+
+INVALID_KEY_COOLDOWN_SECONDS = 3600.0
+RATE_LIMIT_COOLDOWN_SECONDS = 300.0
+TRANSIENT_ERROR_COOLDOWN_SECONDS = 45.0
+
+
+def _mask_api_key(api_key: str) -> str:
+    if len(api_key) <= 12:
+        return "***"
+    return f"{api_key[:6]}...{api_key[-4:]}"
+
+
+def get_gemini_api_keys() -> list[str]:
+    """Return deduplicated Gemini API keys in priority order (supports pool + indexed fallbacks)."""
+    raw_sources: list[str | list[str]] = [
+        getattr(settings, "GEMINI_API_KEY", "") or "",
+        getattr(settings, "GEMINI_API_KEYS", []) or "",
+    ]
+    candidates: list[str] = []
+    for source in raw_sources:
+        items = source if isinstance(source, (list, tuple)) else [str(source)]
+        for raw_block in items:
+            for token in str(raw_block).replace(";", ",").replace("\n", ",").split(","):
+                key = token.strip()
+                if key:
+                    candidates.append(key)
+
+    for idx in range(1, 21):
+        env_key = os.getenv(f"GEMINI_API_KEY_{idx}", "").strip()
+        if env_key:
+            candidates.append(env_key)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for key in candidates:
+        if key not in seen:
+            seen.add(key)
+            deduped.append(key)
+    return deduped
+
+
+def reset_gemini_key_pool_state() -> None:
+    """Clear in-memory cooldown state (primarily for tests)."""
+    with _KEY_POOL_LOCK:
+        _KEY_COOLDOWN_UNTIL.clear()
+
+
+def _get_available_keys(all_keys: list[str]) -> list[str]:
+    now = time.monotonic()
+    with _KEY_POOL_LOCK:
+        return [key for key in all_keys if now >= _KEY_COOLDOWN_UNTIL.get(key, 0.0)]
+
+
+def _mark_key_cooldown(api_key: str, seconds: float) -> None:
+    with _KEY_POOL_LOCK:
+        _KEY_COOLDOWN_UNTIL[api_key] = time.monotonic() + seconds
+
+
+def _clear_key_cooldown(api_key: str) -> None:
+    with _KEY_POOL_LOCK:
+        _KEY_COOLDOWN_UNTIL.pop(api_key, None)
+
+
+def _post_gemini_with_fallback(payload: dict, timeout: int) -> dict:
+    """Call Gemini REST API, failing over automatically across the configured API key pool."""
+    all_keys = get_gemini_api_keys()
+    if not all_keys:
+        raise RuntimeError("No Gemini API keys configured.")
+
+    candidates = _get_available_keys(all_keys)
+    if not candidates:
+        raise RuntimeError("All configured Gemini API keys are currently cooling down after errors.")
+
+    model = settings.GEMINI_MODEL or "gemini-2.5-flash"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    last_error = "Unknown Gemini error"
+
+    for slot, api_key in enumerate(candidates, start=1):
+        masked = _mask_api_key(api_key)
+        try:
+            resp = requests.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                json=payload,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            last_error = f"Network error on key #{slot} ({masked}): {type(exc).__name__}"
+            logger.warning("%s; failing over to next key.", last_error)
+            _mark_key_cooldown(api_key, TRANSIENT_ERROR_COOLDOWN_SECONDS)
+            continue
+
+        if resp.status_code == 200:
+            _clear_key_cooldown(api_key)
+            return resp.json()
+
+        status_code = resp.status_code
+        if status_code in (400, 401, 403):
+            cooldown = INVALID_KEY_COOLDOWN_SECONDS
+        elif status_code == 429:
+            cooldown = RATE_LIMIT_COOLDOWN_SECONDS
+        else:
+            cooldown = TRANSIENT_ERROR_COOLDOWN_SECONDS
+
+        _mark_key_cooldown(api_key, cooldown)
+        last_error = f"HTTP {status_code} on key #{slot} ({masked})"
+        logger.warning("Gemini request failed (%s); failing over to next key.", last_error)
+
+    raise RuntimeError(f"All Gemini API keys failed ({last_error}).")
+
 
 def analyze_panel_image(
     image_bytes: bytes,
     mime_type: str,
     installation: SolarInstallation,
 ) -> dict:
-    """Call Gemini multimodal API (or fallback analyzer when GEMINI_API_KEY is unset)."""
-    if settings.GEMINI_API_KEY:
+    """Call Gemini multimodal API (or fallback analyzer when all keys are unavailable)."""
+    if get_gemini_api_keys():
         try:
             return _call_gemini_vision(image_bytes, mime_type, installation)
         except Exception as exc:
-            logger.warning("Gemini vision call failed, falling back to structured advisory: %s", exc)
+            logger.warning("Gemini vision pool exhausted, falling back to structured advisory: %s", exc)
 
-    # Honest non-Gemini fallback when GEMINI_API_KEY is not configured
+    # Honest non-Gemini fallback when Gemini keys are not configured or exhausted
     return {
         "summary": (
             f"Surface photograph received for {installation.name} ({installation.capacity_kw} kWp). "
-            "Gemini API key is not configured on the server yet; returning baseline visual checklist guidance."
+            "Gemini API is currently unavailable on the server; returning baseline visual checklist guidance."
         ),
         "detected_issues": [
             {
@@ -47,7 +165,7 @@ def analyze_panel_image(
         ],
         "overall_severity": "MEDIUM",
         "confidence": 0.65,
-        "recommended_action": "Configure GEMINI_API_KEY on the Django backend for live AI vision analysis, or book a certified technician inspection.",
+        "recommended_action": "Configure valid Gemini API key(s) on the Django backend for live AI vision analysis, or book a certified technician inspection.",
         "professional_inspection_recommended": True,
         "disclaimer": VISUAL_INSPECTION_DISCLAIMER,
         "ai_provider": "heuristic_fallback",
@@ -55,8 +173,6 @@ def analyze_panel_image(
 
 
 def _call_gemini_vision(image_bytes: bytes, mime_type: str, installation: SolarInstallation) -> dict:
-    model = settings.GEMINI_MODEL or "gemini-2.5-flash"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     b64_data = base64.b64encode(image_bytes).decode("utf-8")
 
     prompt = (
@@ -83,14 +199,7 @@ def _call_gemini_vision(image_bytes: bytes, mime_type: str, installation: SolarI
         ],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    resp = requests.post(
-        url,
-        params={"key": settings.GEMINI_API_KEY},
-        json=payload,
-        timeout=30,
-    )
-    resp.raise_for_status()
-    data = resp.json()
+    data = _post_gemini_with_fallback(payload, timeout=30)
     raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
     parsed = json.loads(raw_text)
 
@@ -151,12 +260,12 @@ def generate_assistant_reply(
             },
         }
 
-    if settings.GEMINI_API_KEY:
+    if get_gemini_api_keys():
         try:
             reply = _call_gemini_chat(user_message, context_summary, history)
             return reply, metadata
         except Exception as exc:
-            logger.warning("Gemini chat failed, using grounded fallback response: %s", exc)
+            logger.warning("Gemini chat pool exhausted, using grounded fallback response: %s", exc)
 
     # Grounded deterministic response using real backend metrics
     lower = user_message.lower()
@@ -200,9 +309,6 @@ def generate_assistant_reply(
 
 
 def _call_gemini_chat(user_message: str, context_summary: str, history: list[dict]) -> str:
-    model = settings.GEMINI_MODEL or "gemini-2.5-flash"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-
     system_instruction = (
         "You are SolarCare AI, an accurate, safety-conscious solar maintenance and performance assistant. "
         "Ground your answers strictly in the customer installation telemetry below. "
@@ -221,12 +327,5 @@ def _call_gemini_chat(user_message: str, context_summary: str, history: list[dic
         "system_instruction": {"parts": [{"text": system_instruction}]},
         "contents": contents,
     }
-    resp = requests.post(
-        url,
-        params={"key": settings.GEMINI_API_KEY},
-        json=payload,
-        timeout=25,
-    )
-    resp.raise_for_status()
-    data = resp.json()
+    data = _post_gemini_with_fallback(payload, timeout=25)
     return data["candidates"][0]["content"]["parts"][0]["text"].strip()

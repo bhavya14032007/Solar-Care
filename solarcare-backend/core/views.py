@@ -22,6 +22,7 @@ from core.models import (
 )
 from core.authentication import is_local_dev_auth_enabled
 from core.permissions import IsTechnician
+from solar.services.gemini_service import get_gemini_api_keys
 from core.serializers import (
     DevAuthLoginSerializer,
     DevAuthRegisterSerializer,
@@ -55,12 +56,14 @@ def _get_backend_status_summary() -> dict:
         settings.SUPABASE_URL and (settings.SUPABASE_JWT_SECRET or settings.SUPABASE_ANON_KEY)
     )
     db_engine = settings.DATABASES.get("default", {}).get("ENGINE", "")
+    gemini_keys = get_gemini_api_keys()
     return {
         "status": "ok",
         "service": "solarcare-backend",
         "supabase_auth_configured": supabase_configured,
         "local_dev_auth_enabled": is_local_dev_auth_enabled(),
-        "gemini_configured": bool(settings.GEMINI_API_KEY),
+        "gemini_configured": len(gemini_keys) > 0,
+        "gemini_key_pool_size": len(gemini_keys),
         "database_engine": "PostgreSQL" if "postgresql" in db_engine else "SQLite (Local Dev)",
     }
 
@@ -113,6 +116,7 @@ class HealthCheckView(APIView):
                 "supabase_auth_configured": summary["supabase_auth_configured"],
                 "local_dev_auth_enabled": summary["local_dev_auth_enabled"],
                 "gemini_configured": summary["gemini_configured"],
+                "gemini_key_pool_size": summary["gemini_key_pool_size"],
             }
         )
 

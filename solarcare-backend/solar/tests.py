@@ -1,12 +1,20 @@
 """Tests for installations, analytics, health scores, visual inspection uploads, and AI assistant."""
 
 import io
+import os
+from types import SimpleNamespace
+from unittest.mock import patch
 from PIL import Image
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
+
+from solar.services.gemini_service import (
+    get_gemini_api_keys,
+    reset_gemini_key_pool_state,
+)
 
 
 def make_test_png_bytes() -> bytes:
@@ -114,3 +122,59 @@ class SolarWorkflowTests(APITestCase):
         self.assertFalse(dash.data["has_installation"])
         ana = self.client.get(reverse("solar-analytics"))
         self.assertEqual(ana.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_gemini_api_key_pool_failover_and_cooldown(self):
+        reset_gemini_key_pool_state()
+        calls = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, **kwargs):
+            # Secret keys must be sent in header, never leaked in URL params
+            self.assertNotIn("key=", url)
+            self.assertFalse(kwargs.get("params"))
+            used_key = (headers or {}).get("x-goog-api-key")
+            calls.append(used_key)
+            if used_key == "key-expired-1":
+                return SimpleNamespace(status_code=403, json=lambda: {"error": {"message": "API key expired"}})
+            if used_key == "key-rate-limited-2":
+                return SimpleNamespace(status_code=429, json=lambda: {"error": {"message": "Quota exceeded"}})
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [{"text": "Live response from healthy fallback key #3."}]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        with override_settings(
+            GEMINI_API_KEY="key-expired-1",
+            GEMINI_API_KEYS=["key-rate-limited-2", "key-healthy-3", "key-expired-1"],
+        ), patch.dict(os.environ, {"GEMINI_API_KEY_2": "key-env-4"}):
+            keys = get_gemini_api_keys()
+            self.assertEqual(keys, ["key-expired-1", "key-rate-limited-2", "key-healthy-3", "key-env-4"])
+
+            with patch("solar.services.gemini_service.requests.post", side_effect=fake_post):
+                chat1 = self.client.post(
+                    reverse("assistant-chat"),
+                    {"message": "Status check?"},
+                    format="json",
+                )
+                self.assertEqual(chat1.status_code, status.HTTP_201_CREATED)
+                self.assertIn("healthy fallback key #3", chat1.data["assistant_message"]["content"])
+                self.assertEqual(calls, ["key-expired-1", "key-rate-limited-2", "key-healthy-3"])
+
+                # Next call must skip cooled-down keys #1 and #2 and go directly to key #3
+                calls.clear()
+                chat2 = self.client.post(
+                    reverse("assistant-chat"),
+                    {"message": "Second check?"},
+                    format="json",
+                )
+                self.assertEqual(chat2.status_code, status.HTTP_201_CREATED)
+                self.assertEqual(calls, ["key-healthy-3"])
+
+        reset_gemini_key_pool_state()

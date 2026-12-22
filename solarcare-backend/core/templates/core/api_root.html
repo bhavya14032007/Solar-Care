@@ -367,7 +367,7 @@
         <article class="stat-card">
           <p class="stat-label">Gemini AI Integration</p>
           <p class="stat-value">
-            {% if gemini_configured %}Live Gemini Key{% else %}Deterministic Fallback{% endif %}
+            {% if gemini_configured %}Live Gemini Pool ({{ gemini_key_pool_size }} key{% if gemini_key_pool_size != 1 %}s{% endif %}){% else %}Deterministic Fallback{% endif %}
           </p>
         </article>
       </div>

@@ -179,7 +179,37 @@ SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "").strip()
 SUPABASE_STORAGE_BUCKET = os.getenv("SUPABASE_STORAGE_BUCKET", "solarcare-media").strip()
 
+def parse_gemini_key_pool(primary: str = "", pool_raw: str = "", extra_env: dict | None = None) -> list[str]:
+    """Build a deduplicated priority list of Gemini API keys from env vars."""
+    candidates: list[str] = []
+    for raw_block in (primary, pool_raw):
+        if not raw_block:
+            continue
+        for token in raw_block.replace(";", ",").replace("\n", ",").split(","):
+            key = token.strip()
+            if key:
+                candidates.append(key)
+
+    env_source = os.environ if extra_env is None else extra_env
+    for idx in range(1, 21):
+        val = str(env_source.get(f"GEMINI_API_KEY_{idx}", "")).strip()
+        if val:
+            candidates.append(val)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for key in candidates:
+        if key not in seen:
+            seen.add(key)
+            deduped.append(key)
+    return deduped
+
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_API_KEYS = parse_gemini_key_pool(
+    GEMINI_API_KEY,
+    os.getenv("GEMINI_API_KEYS", ""),
+)
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 EXPO_ACCESS_TOKEN = os.getenv("EXPO_ACCESS_TOKEN", "").strip()
 

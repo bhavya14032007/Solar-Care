@@ -37,6 +37,8 @@ services:
         value: solarcare-media
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_API_KEYS
+        sync: false
       - key: GEMINI_MODEL
         value: gemini-2.5-flash
       - key: EXPO_ACCESS_TOKEN
