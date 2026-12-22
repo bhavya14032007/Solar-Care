@@ -189,6 +189,46 @@
       padding: var(--space-2);
     }
 
+    .auth-banner {
+      display: none;
+      background-color: var(--color-emerald-soft);
+      border: 1px solid var(--color-emerald);
+      border-radius: var(--radius-lg);
+      padding: var(--space-3);
+      margin-bottom: var(--space-3);
+    }
+
+    .auth-banner.is-visible {
+      display: block;
+    }
+
+    .auth-banner h2 {
+      margin: 0 0 var(--space-1) 0;
+      font-size: 20px;
+    }
+
+    .auth-banner p {
+      margin: 0 0 var(--space-2) 0;
+      color: var(--color-text);
+    }
+
+    .auth-cta {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 var(--space-3);
+      border-radius: var(--radius-pill);
+      background-color: #14532D;
+      color: #FFFFFF;
+      font-weight: 700;
+      font-size: 14px;
+    }
+
+    .auth-cta:hover {
+      text-decoration: none;
+      opacity: 0.92;
+    }
+
     .grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -289,9 +329,15 @@
   </header>
 
   <main class="container">
+    <section id="authCallbackBanner" class="auth-banner" aria-live="polite" aria-labelledby="auth-callback-title">
+      <h2 id="auth-callback-title">Email Verification Complete</h2>
+      <p id="authCallbackMsg">Your SolarCare account email has been confirmed. Tap below to open the mobile app and sign in.</p>
+      <a id="openAppLink" class="auth-cta" href="solarcare://callback">Open SolarCare App</a>
+    </section>
+
     <section class="hero-card" aria-labelledby="service-heading">
       <span class="status-pill">Status: {{ status|upper }}</span>
-      <h2 id="service-heading">SolarCare REST API is running on port 8000</h2>
+      <h2 id="service-heading">SolarCare REST API is running</h2>
       <p>
         This port serves the backend REST API under <code>/api/v1/</code> and Django administration under <code>/admin/</code>.
       </p>
@@ -354,12 +400,42 @@
     (function () {
       const root = document.documentElement;
       const btn = document.getElementById("themeToggle");
-      if (!btn) return;
-      btn.addEventListener("click", function () {
-        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-        root.setAttribute("data-theme", next);
-        btn.setAttribute("aria-pressed", String(next === "dark"));
-      });
+      if (btn) {
+        btn.addEventListener("click", function () {
+          const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+          root.setAttribute("data-theme", next);
+          btn.setAttribute("aria-pressed", String(next === "dark"));
+        });
+      }
+
+      const combined = (window.location.search || "") + (window.location.hash || "");
+      const hasAuthPayload =
+        combined.indexOf("access_token=") !== -1 ||
+        combined.indexOf("code=") !== -1 ||
+        combined.indexOf("token_hash=") !== -1 ||
+        combined.indexOf("type=signup") !== -1 ||
+        combined.indexOf("type=recovery") !== -1 ||
+        combined.indexOf("error_description=") !== -1;
+
+      if (hasAuthPayload) {
+        const banner = document.getElementById("authCallbackBanner");
+        const title = document.getElementById("auth-callback-title");
+        const msg = document.getElementById("authCallbackMsg");
+        const openLink = document.getElementById("openAppLink");
+        const searchParams = new URLSearchParams(window.location.search);
+        const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+        const errDesc = searchParams.get("error_description") || hashParams.get("error_description");
+        if (errDesc) {
+          title.textContent = "Verification Link Issue";
+          msg.textContent = errDesc;
+        }
+        if (openLink) {
+          openLink.setAttribute("href", "solarcare://callback" + window.location.search + window.location.hash);
+        }
+        if (banner) {
+          banner.classList.add("is-visible");
+        }
+      }
     })();
   </script>
 </body>

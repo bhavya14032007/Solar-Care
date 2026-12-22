@@ -35,7 +35,14 @@ If initializing Git at the root `Solar Care` folder, note that `solarcare-mobile
 | `GEMINI_API_KEY` | Server-side Google Gemini API key for visual diagnostics & assistant chat. |
 | `ALLOW_DEMO_AUTH` | Set to `True` only while Supabase keys are left blank so seeded demo accounts work cleanly; automatically overridden whenever `SUPABASE_URL` or `SUPABASE_JWT_SECRET` is configured. |
 
-### 4. Verify Render Deployment
+### 4. Configure Supabase Auth Redirect URLs (Required for Verification Emails)
+By default, Supabase redirects signup confirmation and password reset links to `http://localhost:3000`. Update **Supabase Dashboard -> Authentication -> URL Configuration**:
+- **Site URL:** `https://<your-service>.onrender.com`
+- **Redirect URLs:** add both:
+  - `solarcare://**`
+  - `https://<your-service>.onrender.com/**`
+
+### 5. Verify Render Deployment
 Open your assigned Render URL in a browser:
 - `https://<your-service>.onrender.com/` — renders the SolarCare API status portal (or JSON via `?format=json`).
 - `https://<your-service>.onrender.com/api/v1/health/` — confirms database, auth mode, and Gemini configuration.
