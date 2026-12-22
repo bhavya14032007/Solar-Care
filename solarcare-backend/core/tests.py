@@ -1,0 +1,157 @@
+"""Tests for Supabase/local JWT authentication, role enforcement, and notifications."""
+
+from datetime import datetime, timedelta, timezone
+import jwt
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.test import override_settings
+from django.urls import reverse
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from core.models import TechnicianProfile, UserProfile, UserRole, VerificationStatus
+
+User = get_user_model()
+
+
+@override_settings(DEBUG=True, SUPABASE_URL="", SUPABASE_JWT_SECRET="")
+class AuthenticationAndRoleTests(APITestCase):
+    def test_root_endpoint_serves_json_and_browser_html(self):
+        json_resp = self.client.get(reverse("api-root"))
+        self.assertEqual(json_resp.status_code, status.HTTP_200_OK)
+        payload = json_resp.json()
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["api_base"], "/api/v1/")
+        self.assertIn("health", payload["endpoints"])
+        self.assertEqual(payload["endpoints"]["services"], "/api/v1/services/")
+
+        v1_resp = self.client.get(reverse("api-v1-root"))
+        self.assertEqual(v1_resp.status_code, status.HTTP_200_OK)
+
+        html_resp = self.client.get(reverse("api-root"), HTTP_ACCEPT="text/html")
+        self.assertEqual(html_resp.status_code, status.HTTP_200_OK)
+        self.assertIn("SolarCare API Backend", html_resp.content.decode("utf-8"))
+
+    def test_health_endpoint_is_public(self):
+        resp = self.client.get(reverse("health-check"))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data["status"], "ok")
+
+    def test_dev_register_login_and_role_isolation(self):
+        reg_resp = self.client.post(
+            reverse("auth-dev-register"),
+            {
+                "email": "cust1@example.com",
+                "password": "Password123!",
+                "full_name": "Aarav Patel",
+                "role": "CUSTOMER",
+            },
+            format="json",
+        )
+        self.assertEqual(reg_resp.status_code, status.HTTP_201_CREATED)
+        token = reg_resp.data["access_token"]
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        me_resp = self.client.get(reverse("auth-me"))
+        self.assertEqual(me_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(me_resp.data["role"], "CUSTOMER")
+
+        # Customer must be rejected from technician endpoints
+        tech_dash = self.client.get(reverse("technician-dashboard"))
+        self.assertEqual(tech_dash.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_unverified_technician_cannot_access_requests(self):
+        reg_resp = self.client.post(
+            reverse("auth-dev-register"),
+            {
+                "email": "tech1@example.com",
+                "password": "Password123!",
+                "full_name": "Vikram Rao",
+                "role": "TECHNICIAN",
+            },
+            format="json",
+        )
+        self.assertEqual(reg_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(
+            reg_resp.data["profile"]["technician_profile"]["verification_status"],
+            VerificationStatus.PENDING,
+        )
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {reg_resp.data['access_token']}")
+        dash_resp = self.client.get(reverse("technician-dashboard"))
+        self.assertEqual(dash_resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(dash_resp.data["is_verified"])
+
+        req_resp = self.client.get(reverse("technician-requests"))
+        self.assertEqual(req_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_expired_jwt_is_rejected(self):
+        expired_payload = {
+            "iss": "solarcare-local-dev",
+            "aud": "solarcare-mobile",
+            "sub": "expired-uid",
+            "email": "expired@example.com",
+            "exp": int((datetime.now(tz=timezone.utc) - timedelta(minutes=5)).timestamp()),
+        }
+        token = jwt.encode(expired_payload, settings.SECRET_KEY, algorithm="HS256")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        resp = self.client.get(reverse("auth-me"))
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    @override_settings(SUPABASE_JWT_SECRET="test-supabase-hs256-secret-32bytes!", DEBUG=False)
+    def test_supabase_hs256_jwt_authenticates_and_creates_profile(self):
+        payload = {
+            "sub": "supa-uuid-12345",
+            "email": "supa.user@example.com",
+            "user_metadata": {"full_name": "Supabase User", "requested_role": "CUSTOMER"},
+            "exp": int((datetime.now(tz=timezone.utc) + timedelta(minutes=10)).timestamp()),
+        }
+        token = jwt.encode(payload, "test-supabase-hs256-secret-32bytes!", algorithm="HS256")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        resp = self.client.get(reverse("auth-me"))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data["supabase_uid"], "supa-uuid-12345")
+        self.assertEqual(resp.data["role"], "CUSTOMER")
+
+    def test_notifications_and_technician_profile_update(self):
+        tech_reg = self.client.post(
+            reverse("auth-dev-register"),
+            {
+                "email": "tech.notif@example.com",
+                "password": "Password123!",
+                "full_name": "Kiran Mehta",
+                "role": "TECHNICIAN",
+            },
+            format="json",
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {tech_reg.data['access_token']}")
+        patch_resp = self.client.patch(
+            reverse("auth-tech-profile"),
+            {"experience_years": 7, "is_available": False},
+            format="json",
+        )
+        self.assertEqual(patch_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_resp.data["experience_years"], 7)
+        self.assertFalse(patch_resp.data["is_available"])
+
+        notif_resp = self.client.get(reverse("notification-list"))
+        self.assertEqual(notif_resp.status_code, status.HTTP_200_OK)
+        read_all = self.client.post(reverse("notification-read-all"))
+        self.assertEqual(read_all.status_code, status.HTTP_200_OK)
+
+    @override_settings(DEBUG=False, ALLOW_DEMO_AUTH=True, SUPABASE_URL="", SUPABASE_JWT_SECRET="")
+    def test_allow_demo_auth_works_when_debug_false_and_supabase_unset(self):
+        reg = self.client.post(
+            reverse("auth-dev-register"),
+            {
+                "email": "render.demo@example.com",
+                "password": "Password123!",
+                "full_name": "Render Demo",
+                "role": "CUSTOMER",
+            },
+            format="json",
+        )
+        self.assertEqual(reg.status_code, status.HTTP_201_CREATED)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {reg.data['access_token']}")
+        me = self.client.get(reverse("auth-me"))
+        self.assertEqual(me.status_code, status.HTTP_200_OK)

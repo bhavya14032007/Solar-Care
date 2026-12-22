@@ -1,0 +1,43 @@
+services:
+  - type: web
+    name: solarcare-api
+    runtime: python
+    plan: free
+    rootDir: solarcare-backend
+    buildCommand: bash build.sh
+    startCommand: >-
+      python manage.py migrate --noinput &&
+      python -c "import os,django; os.environ.setdefault('DJANGO_SETTINGS_MODULE','solarcare_api.settings'); django.setup(); from marketplace.models import MaintenanceService; from django.core.management import call_command; MaintenanceService.objects.exists() or call_command('seed_solarcare')" &&
+      gunicorn solarcare_api.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 120
+    healthCheckPath: /api/v1/health/
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.1"
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: DJANGO_DEBUG
+        value: "False"
+      - key: ALLOW_DEMO_AUTH
+        value: "True"
+      - key: CORS_ALLOW_ALL_ORIGINS
+        value: "True"
+      - key: SERVE_LOCAL_MEDIA
+        value: "True"
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: solarcare-media
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: EXPO_ACCESS_TOKEN
+        sync: false

@@ -1,0 +1,1 @@
+"""SolarCare Django API package."""
