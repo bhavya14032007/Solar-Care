@@ -69,7 +69,9 @@ class OnboardingSerializer(serializers.Serializer):
     certification_id = serializers.CharField(max_length=100, required=False, allow_blank=True)
 
 
-class DevAuthRegisterSerializer(serializers.Serializer):
+class AccountRegisterSerializer(serializers.Serializer):
+    """Validated payload for creating a customer or technician account."""
+
     email = serializers.EmailField()
     password = serializers.CharField(min_length=6, write_only=True)
     full_name = serializers.CharField(max_length=150)
@@ -80,6 +82,9 @@ class DevAuthRegisterSerializer(serializers.Serializer):
     experience_years = serializers.IntegerField(min_value=0, max_value=60, required=False, default=2)
     skills = serializers.ListField(child=serializers.CharField(max_length=80), required=False)
     service_area = serializers.CharField(max_length=150, required=False, allow_blank=True)
+
+
+DevAuthRegisterSerializer = AccountRegisterSerializer
 
 
 class DevAuthLoginSerializer(serializers.Serializer):

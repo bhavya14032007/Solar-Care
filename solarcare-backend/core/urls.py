@@ -2,6 +2,7 @@
 
 from django.urls import path
 from core.views import (
+    AccountRegisterView,
     DevLoginView,
     DevRegisterView,
     DevicePushTokenView,
@@ -18,6 +19,7 @@ urlpatterns = [
     path("", RootStatusView.as_view(), name="api-v1-root"),
     path("health/", HealthCheckView.as_view(), name="health-check"),
     path("auth/me/", MeProfileView.as_view(), name="auth-me"),
+    path("auth/register/", AccountRegisterView.as_view(), name="auth-register"),
     path("auth/onboarding/", OnboardingView.as_view(), name="auth-onboarding"),
     path("auth/technician-profile/", TechnicianProfileMeView.as_view(), name="auth-tech-profile"),
     path("auth/dev/register/", DevRegisterView.as_view(), name="auth-dev-register"),

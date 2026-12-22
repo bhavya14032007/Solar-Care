@@ -36,6 +36,7 @@ Content-Type: application/json
 | --- | --- | --- | --- |
 | `GET` | `/` & `/api/v1/` | Public | HTML status portal for browsers / JSON API index (`?format=json` or `Accept: application/json`) |
 | `GET` | `/api/v1/health/` | Public | Service status & auth/Gemini mode flags |
+| `POST` | `/api/v1/auth/register/` | Public | Create email-confirmed customer/technician account and return immediate active session |
 | `POST` | `/api/v1/auth/dev/register/` | Public (Dev only) | Register customer or technician (when Supabase keys unset) |
 | `POST` | `/api/v1/auth/dev/login/` | Public (Dev only) | Login and receive signed JWT (when Supabase keys unset) |
 | `GET` | `/api/v1/auth/me/` | Authenticated | Fetch authoritative `UserProfile` & `TechnicianProfile` |

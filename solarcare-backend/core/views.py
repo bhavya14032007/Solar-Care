@@ -1,8 +1,10 @@
 """Views for authentication, profiles, technician onboarding, notifications, and health check."""
 
 from datetime import datetime, timedelta, timezone
+import logging
 import uuid
 import jwt
+import requests
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
 from django.db import transaction
@@ -10,6 +12,7 @@ from django.http import JsonResponse
 from django.shortcuts import render
 from django.views import View
 from rest_framework import generics, permissions, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -24,8 +27,8 @@ from core.authentication import is_local_dev_auth_enabled
 from core.permissions import IsTechnician
 from solar.services.gemini_service import get_gemini_api_keys
 from core.serializers import (
+    AccountRegisterSerializer,
     DevAuthLoginSerializer,
-    DevAuthRegisterSerializer,
     DevicePushTokenSerializer,
     NotificationSerializer,
     OnboardingSerializer,
@@ -34,6 +37,158 @@ from core.serializers import (
 )
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
+
+
+class _SupabaseRegistrationUnavailable(Exception):
+    """Raised when server-side Supabase admin signup cannot run cleanly."""
+
+
+def _provision_user_profile(user, data: dict, supabase_uid: str) -> UserProfile:
+    """Create the authoritative UserProfile and optional pending TechnicianProfile."""
+    profile = UserProfile.objects.create(
+        user=user,
+        supabase_uid=supabase_uid,
+        full_name=data["full_name"].strip(),
+        phone=(data.get("phone") or "").strip(),
+        city=(data.get("city") or "Pune").strip() or "Pune",
+        state=(data.get("state") or "Maharashtra").strip() or "Maharashtra",
+        role=data["role"],
+        onboarding_completed=True,
+    )
+    if profile.role == UserRole.TECHNICIAN:
+        TechnicianProfile.objects.create(
+            profile=profile,
+            experience_years=data.get("experience_years", 2),
+            skills=data.get("skills", ["Panel Cleaning", "General Inspection"]),
+            service_area=(data.get("service_area") or "").strip()
+            or f"{profile.city}, {profile.state}",
+        )
+    return profile
+
+
+def _extract_supabase_error_message(resp: requests.Response) -> str:
+    try:
+        body = resp.json()
+    except ValueError:
+        return resp.text.strip()
+    if isinstance(body, dict):
+        for key in ("msg", "message", "error_description", "error"):
+            val = body.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _create_supabase_confirmed_user(email: str, password: str, data: dict) -> str:
+    """Create an email-confirmed Supabase user via the server-side Admin API."""
+    user_metadata: dict = {
+        "full_name": data["full_name"].strip(),
+        "requested_role": data["role"],
+        "city": (data.get("city") or "Pune").strip() or "Pune",
+        "state": (data.get("state") or "Maharashtra").strip() or "Maharashtra",
+        "phone": (data.get("phone") or "").strip(),
+    }
+    if data["role"] == UserRole.TECHNICIAN:
+        user_metadata["experience_years"] = data.get("experience_years", 2)
+        if "skills" in data:
+            user_metadata["skills"] = data["skills"]
+        if data.get("service_area"):
+            user_metadata["service_area"] = data["service_area"].strip()
+
+    admin_url = f"{settings.SUPABASE_URL}/auth/v1/admin/users"
+    headers = {
+        "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = requests.post(
+            admin_url,
+            headers=headers,
+            json={
+                "email": email,
+                "password": password,
+                "email_confirm": True,
+                "user_metadata": user_metadata,
+            },
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        logger.warning("Supabase Admin signup unreachable: %s", type(exc).__name__)
+        raise _SupabaseRegistrationUnavailable(
+            "Authentication service is temporarily unavailable."
+        ) from exc
+
+    if resp.status_code in (400, 409, 422):
+        msg = _extract_supabase_error_message(resp)
+        if "already" in msg.lower() or "exists" in msg.lower():
+            raise ValidationError(
+                {"detail": "An account with this email already exists. Please sign in instead."}
+            )
+        raise ValidationError({"detail": msg or "Unable to create account with the provided details."})
+
+    if resp.status_code not in (200, 201):
+        logger.warning("Supabase Admin signup returned HTTP %s", resp.status_code)
+        raise _SupabaseRegistrationUnavailable(
+            "Server-side auto-confirmed signup is currently unavailable."
+        )
+
+    try:
+        supa_user = resp.json()
+    except ValueError as exc:
+        raise _SupabaseRegistrationUnavailable("Invalid response from Supabase Admin API.") from exc
+
+    supabase_uid = str(supa_user.get("id") or "").strip()
+    if not supabase_uid:
+        raise _SupabaseRegistrationUnavailable("Supabase did not return a user identifier.")
+    return supabase_uid
+
+
+def _delete_supabase_user_best_effort(supabase_uid: str) -> None:
+    """Clean up a newly created Supabase user if local Django persistence fails."""
+    try:
+        requests.delete(
+            f"{settings.SUPABASE_URL}/auth/v1/admin/users/{supabase_uid}",
+            headers={
+                "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+                "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+            },
+            timeout=10,
+        )
+    except requests.RequestException:
+        pass
+
+
+def _exchange_supabase_password_token(email: str, password: str) -> dict[str, str]:
+    """Sign in via Supabase password grant so the client receives a live session immediately."""
+    api_key = settings.SUPABASE_ANON_KEY or settings.SUPABASE_SERVICE_ROLE_KEY
+    if not (settings.SUPABASE_URL and api_key):
+        return {}
+    try:
+        resp = requests.post(
+            f"{settings.SUPABASE_URL}/auth/v1/token?grant_type=password",
+            headers={
+                "apikey": api_key,
+                "Content-Type": "application/json",
+            },
+            json={"email": email, "password": password},
+            timeout=15,
+        )
+    except requests.RequestException:
+        return {}
+
+    if resp.status_code != 200:
+        return {}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {}
+    access_token = str(payload.get("access_token") or "")
+    refresh_token = str(payload.get("refresh_token") or "")
+    if not access_token:
+        return {}
+    return {"access_token": access_token, "refresh_token": refresh_token}
 
 
 def _issue_local_dev_jwt(profile: UserProfile) -> str:
@@ -194,6 +349,87 @@ class TechnicianProfileMeView(APIView):
         return Response(serializer.data)
 
 
+class AccountRegisterView(APIView):
+    """Create an email-confirmed Supabase user + Django profile and return an active session."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = AccountRegisterSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        email = data["email"].strip().lower()
+
+        if User.objects.filter(email__iexact=email).exists():
+            return Response(
+                {"detail": "An account with this email already exists. Please sign in instead."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if settings.SUPABASE_URL and settings.SUPABASE_SERVICE_ROLE_KEY:
+            try:
+                supabase_uid = _create_supabase_confirmed_user(email, data["password"], data)
+            except _SupabaseRegistrationUnavailable as exc:
+                return Response(
+                    {"detail": str(exc)},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+            try:
+                with transaction.atomic():
+                    username = f"sc_{supabase_uid[:24]}"
+                    if User.objects.filter(username=username).exists():
+                        username = f"sc_{supabase_uid[:18]}_{uuid.uuid4().hex[:6]}"
+                    user = User.objects.create_user(username=username, email=email)
+                    user.set_unusable_password()
+                    user.save()
+                    profile = _provision_user_profile(user=user, data=data, supabase_uid=supabase_uid)
+            except Exception:
+                _delete_supabase_user_best_effort(supabase_uid)
+                raise
+
+            session_tokens = _exchange_supabase_password_token(email, data["password"])
+            return Response(
+                {
+                    "access_token": session_tokens.get("access_token", ""),
+                    "refresh_token": session_tokens.get("refresh_token", ""),
+                    "token_type": "bearer",
+                    "auth_mode": "supabase",
+                    "email_confirmed": True,
+                    "profile": UserProfileSerializer(profile).data,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+
+        if is_local_dev_auth_enabled():
+            with transaction.atomic():
+                uid = str(uuid.uuid4())
+                user = User.objects.create_user(
+                    username=email,
+                    email=email,
+                    password=data["password"],
+                )
+                profile = _provision_user_profile(user=user, data=data, supabase_uid=uid)
+            token = _issue_local_dev_jwt(profile)
+            return Response(
+                {
+                    "access_token": token,
+                    "refresh_token": "",
+                    "token_type": "bearer",
+                    "auth_mode": "local_dev",
+                    "email_confirmed": True,
+                    "profile": UserProfileSerializer(profile).data,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+
+        return Response(
+            {"detail": "Auto-confirmed registration requires SUPABASE_SERVICE_ROLE_KEY on the backend."},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+
 class DevRegisterView(APIView):
     """Local development registration fallback when Supabase keys are not yet configured."""
 
@@ -207,7 +443,7 @@ class DevRegisterView(APIView):
                 {"detail": "Local dev auth is disabled. Use Supabase Auth."},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        serializer = DevAuthRegisterSerializer(data=request.data)
+        serializer = AccountRegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         email = data["email"].strip().lower()
@@ -224,23 +460,7 @@ class DevRegisterView(APIView):
             email=email,
             password=data["password"],
         )
-        profile = UserProfile.objects.create(
-            user=user,
-            supabase_uid=uid,
-            full_name=data["full_name"],
-            phone=data.get("phone", ""),
-            city=data.get("city", "Pune"),
-            state=data.get("state", "Maharashtra"),
-            role=data["role"],
-            onboarding_completed=True,
-        )
-        if profile.role == UserRole.TECHNICIAN:
-            TechnicianProfile.objects.create(
-                profile=profile,
-                experience_years=data.get("experience_years", 2),
-                skills=data.get("skills", ["Panel Cleaning", "General Inspection"]),
-                service_area=data.get("service_area") or f"{profile.city}, {profile.state}",
-            )
+        profile = _provision_user_profile(user=user, data=data, supabase_uid=uid)
 
         token = _issue_local_dev_jwt(profile)
         return Response(

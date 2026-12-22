@@ -180,3 +180,172 @@ class AuthenticationAndRoleTests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data["supabase_uid"], "es256-user-uuid")
         self.assertEqual(resp.data["role"], "CUSTOMER")
+
+
+def _fake_http_response(status_code: int, payload: dict):
+    return SimpleNamespace(
+        status_code=status_code,
+        text="",
+        json=lambda: payload,
+    )
+
+
+class SupabaseAutoConfirmRegistrationTests(APITestCase):
+    @override_settings(
+        SUPABASE_URL="https://example.supabase.co",
+        SUPABASE_SERVICE_ROLE_KEY="srv-role-secret",
+        SUPABASE_ANON_KEY="anon-key",
+        DEBUG=False,
+    )
+    def test_register_customer_auto_confirms_and_returns_session(self):
+        captured_calls = []
+
+        def fake_post(url, **kwargs):
+            captured_calls.append((url, kwargs))
+            if url.endswith("/auth/v1/admin/users"):
+                return _fake_http_response(
+                    201,
+                    {"id": "supa-auto-cust-1", "email": "new.cust@example.com"},
+                )
+            if "/auth/v1/token" in url:
+                return _fake_http_response(
+                    200,
+                    {"access_token": "live-jwt-access", "refresh_token": "live-jwt-refresh"},
+                )
+            raise AssertionError(f"Unexpected POST url: {url}")
+
+        with patch("core.views.requests.post", side_effect=fake_post):
+            resp = self.client.post(
+                reverse("auth-register"),
+                {
+                    "email": "New.Cust@example.com",
+                    "password": "Password123!",
+                    "full_name": "Rohan Kulkarni",
+                    "role": "CUSTOMER",
+                    "city": "Pune",
+                    "state": "Maharashtra",
+                },
+                format="json",
+            )
+
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(resp.data["email_confirmed"])
+        self.assertEqual(resp.data["access_token"], "live-jwt-access")
+        self.assertEqual(resp.data["refresh_token"], "live-jwt-refresh")
+        self.assertEqual(resp.data["profile"]["role"], UserRole.CUSTOMER)
+        self.assertTrue(resp.data["profile"]["onboarding_completed"])
+
+        admin_payload = captured_calls[0][1]["json"]
+        self.assertTrue(admin_payload["email_confirm"])
+        self.assertEqual(admin_payload["email"], "new.cust@example.com")
+
+    @override_settings(
+        SUPABASE_URL="https://example.supabase.co",
+        SUPABASE_SERVICE_ROLE_KEY="srv-role-secret",
+        SUPABASE_ANON_KEY="anon-key",
+        DEBUG=False,
+    )
+    def test_register_technician_starts_pending_even_when_auto_confirmed(self):
+        def fake_post(url, **kwargs):
+            if url.endswith("/auth/v1/admin/users"):
+                return _fake_http_response(201, {"id": "supa-auto-tech-1"})
+            return _fake_http_response(
+                200,
+                {"access_token": "tech-jwt-access", "refresh_token": "tech-jwt-refresh"},
+            )
+
+        with patch("core.views.requests.post", side_effect=fake_post):
+            resp = self.client.post(
+                reverse("auth-register"),
+                {
+                    "email": "new.tech@example.com",
+                    "password": "Password123!",
+                    "full_name": "Suresh Kale",
+                    "role": "TECHNICIAN",
+                    "experience_years": 6,
+                    "skills": ["Panel Cleaning"],
+                    "service_area": "Pune West",
+                },
+                format="json",
+            )
+
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data["profile"]["role"], UserRole.TECHNICIAN)
+        self.assertEqual(
+            resp.data["profile"]["technician_profile"]["verification_status"],
+            VerificationStatus.PENDING,
+        )
+
+    @override_settings(
+        SUPABASE_URL="https://example.supabase.co",
+        SUPABASE_SERVICE_ROLE_KEY="srv-role-secret",
+        DEBUG=False,
+    )
+    def test_register_duplicate_email_in_supabase_rejected(self):
+        with patch(
+            "core.views.requests.post",
+            return_value=_fake_http_response(
+                422,
+                {"code": "email_exists", "msg": "A user with this email address has already been registered"},
+            ),
+        ):
+            resp = self.client.post(
+                reverse("auth-register"),
+                {
+                    "email": "existing@example.com",
+                    "password": "Password123!",
+                    "full_name": "Existing User",
+                    "role": "CUSTOMER",
+                },
+                format="json",
+            )
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("already exists", resp.data["detail"].lower())
+        self.assertFalse(User.objects.filter(email="existing@example.com").exists())
+
+    @override_settings(
+        SUPABASE_URL="https://example.supabase.co",
+        SUPABASE_SERVICE_ROLE_KEY="",
+        DEBUG=False,
+    )
+    def test_register_without_service_role_key_returns_503_for_clean_fallback(self):
+        resp = self.client.post(
+            reverse("auth-register"),
+            {
+                "email": "fallback@example.com",
+                "password": "Password123!",
+                "full_name": "Fallback User",
+                "role": "CUSTOMER",
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    @override_settings(
+        SUPABASE_URL="https://example.supabase.co",
+        SUPABASE_SERVICE_ROLE_KEY="srv-role-secret",
+        DEBUG=False,
+    )
+    def test_register_cleans_up_supabase_user_if_local_db_save_fails(self):
+        with (
+            patch(
+                "core.views.requests.post",
+                return_value=_fake_http_response(201, {"id": "supa-rollback-uid"}),
+            ),
+            patch("core.views._provision_user_profile", side_effect=RuntimeError("db failure")),
+            patch("core.views.requests.delete") as mock_delete,
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    reverse("auth-register"),
+                    {
+                        "email": "rollback@example.com",
+                        "password": "Password123!",
+                        "full_name": "Rollback User",
+                        "role": "CUSTOMER",
+                    },
+                    format="json",
+                )
+        mock_delete.assert_called_once()
+        self.assertIn("supa-rollback-uid", mock_delete.call_args.args[0])
