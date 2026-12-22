@@ -425,9 +425,13 @@
         const searchParams = new URLSearchParams(window.location.search);
         const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
         const errDesc = searchParams.get("error_description") || hashParams.get("error_description");
+        const cbType = searchParams.get("type") || hashParams.get("type");
         if (errDesc) {
           title.textContent = "Verification Link Issue";
           msg.textContent = errDesc;
+        } else if (cbType === "recovery") {
+          title.textContent = "Password Reset Ready";
+          msg.textContent = "Tap below to open the SolarCare app and set your new password.";
         }
         if (openLink) {
           openLink.setAttribute("href", "solarcare://callback" + window.location.search + window.location.hash);

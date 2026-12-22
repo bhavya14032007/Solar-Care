@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Any, Optional, Tuple
 import jwt
-from jwt import PyJWKClient
+from jwt import PyJWKClient, PyJWKClientConnectionError, PyJWKClientError
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
@@ -14,9 +14,15 @@ from core.models import TechnicianProfile, UserProfile, UserRole
 User = get_user_model()
 
 
-@lru_cache(maxsize=2)
-def _get_jwks_client(jwks_url: str) -> PyJWKClient:
-    return PyJWKClient(jwks_url, cache_keys=True)
+@lru_cache(maxsize=4)
+def _get_jwks_client(jwks_url: str, anon_key: str = "") -> PyJWKClient:
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "SolarCare-API/1.0",
+    }
+    if anon_key:
+        headers["apikey"] = anon_key
+    return PyJWKClient(jwks_url, cache_keys=True, headers=headers, timeout=15)
 
 
 def is_local_dev_auth_enabled() -> bool:
@@ -41,15 +47,26 @@ def decode_supabase_or_local_jwt(token: str) -> dict[str, Any]:
     if settings.SUPABASE_URL and alg in ("RS256", "ES256"):
         jwks_url = f"{settings.SUPABASE_URL}/auth/v1/.well-known/jwks.json"
         try:
-            signing_key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(token)
+            signing_key = _get_jwks_client(
+                jwks_url, getattr(settings, "SUPABASE_ANON_KEY", "")
+            ).get_signing_key_from_jwt(token)
             return jwt.decode(
                 token,
                 signing_key.key,
                 algorithms=["RS256", "ES256"],
+                leeway=60,
                 options={"verify_aud": False},
             )
         except jwt.ExpiredSignatureError as exc:
             raise exceptions.AuthenticationFailed("Session token has expired.") from exc
+        except PyJWKClientConnectionError as exc:
+            raise exceptions.AuthenticationFailed(
+                "Unable to reach Supabase JWKS endpoint. Verify SUPABASE_URL on backend."
+            ) from exc
+        except PyJWKClientError as exc:
+            raise exceptions.AuthenticationFailed(
+                "Supabase signing key mismatch. Verify SUPABASE_URL matches mobile app."
+            ) from exc
         except jwt.PyJWTError as exc:
             raise exceptions.AuthenticationFailed("Invalid Supabase JWKS token.") from exc
 
@@ -60,6 +77,7 @@ def decode_supabase_or_local_jwt(token: str) -> dict[str, Any]:
                 token,
                 settings.SUPABASE_JWT_SECRET,
                 algorithms=["HS256"],
+                leeway=60,
                 options={"verify_aud": False},
             )
         except jwt.ExpiredSignatureError as exc:
@@ -75,6 +93,7 @@ def decode_supabase_or_local_jwt(token: str) -> dict[str, Any]:
                 settings.SECRET_KEY,
                 algorithms=["HS256"],
                 audience="solarcare-mobile",
+                leeway=60,
             )
             if payload.get("iss") != "solarcare-local-dev":
                 raise exceptions.AuthenticationFailed("Invalid local token issuer.")

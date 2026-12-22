@@ -16,7 +16,7 @@
 | Phase 5 | AI Visual Inspection & SolarCare AI Assistant | **Completed** | Camera/gallery panel photo inspection with mandatory disclaimer + context-aware AI assistant chat |
 | Phase 6 | Marketplace, Verified Technicians, Bookings & Passport | **Completed** | Service categories, verified technician directory, booking creation, duplicate/slot conflict checks, live tracking timeline, and Maintenance Passport |
 | Phase 7 | Technician Dashboard, Requests, Checklists & Photos | **Completed** | Verification-gated dashboard (`PENDING`/`VERIFIED`/`REJECTED`), atomic accept/reject, Maps navigation, 8-point safety checklist, before/after photo upload, and completion report |
-| Phase 8 | End-to-End QA, Android Build Config & Final Docs | **Completed** | Django test suite (`11/11` passing), TypeScript `tsc --noEmit` (`0` errors), Expo Web export (`3435` modules, `39` bundles) & Android Hermes export (`4243` modules) verified, and headless Edge E2E customer/technician suite passed with zero runtime errors |
+| Phase 8 | End-to-End QA, Android Build Config & Final Docs | **Completed** | Django test suite (`13/13` passing), TypeScript `tsc --noEmit` (`0` errors), Expo Web export (`3435` modules, `39` bundles) & Android release APK build (`SolarCare.apk`, `65.73 MB`) verified, and headless Edge E2E customer/technician suite passed with zero runtime errors |
 
 ---
 

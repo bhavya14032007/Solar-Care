@@ -1,6 +1,9 @@
 """Tests for Supabase/local JWT authentication, role enforcement, and notifications."""
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
+from cryptography.hazmat.primitives.asymmetric import ec
 import jwt
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -155,3 +158,25 @@ class AuthenticationAndRoleTests(APITestCase):
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {reg.data['access_token']}")
         me = self.client.get(reverse("auth-me"))
         self.assertEqual(me.status_code, status.HTTP_200_OK)
+
+    @override_settings(SUPABASE_URL="https://example.supabase.co", SUPABASE_JWT_SECRET="", DEBUG=False)
+    def test_supabase_es256_jwks_with_iat_clock_skew(self):
+        priv_key = ec.generate_private_key(ec.SECP256R1())
+        now_ts = int(datetime.now(tz=timezone.utc).timestamp())
+        payload = {
+            "sub": "es256-user-uuid",
+            "email": "es256.user@example.com",
+            "user_metadata": {"full_name": "ES256 User", "requested_role": "CUSTOMER"},
+            "iat": now_ts + 5,
+            "exp": now_ts + 600,
+        }
+        token = jwt.encode(payload, priv_key, algorithm="ES256", headers={"kid": "test-kid"})
+        fake_client = SimpleNamespace(
+            get_signing_key_from_jwt=lambda _tok: SimpleNamespace(key=priv_key.public_key())
+        )
+        with patch("core.authentication._get_jwks_client", return_value=fake_client):
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+            resp = self.client.get(reverse("auth-me"))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data["supabase_uid"], "es256-user-uuid")
+        self.assertEqual(resp.data["role"], "CUSTOMER")
