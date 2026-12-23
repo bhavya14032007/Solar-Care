@@ -256,6 +256,28 @@ class RootStatusView(View):
         )
 
 
+class UptimeHealthView(View):
+    """Lightweight public liveness endpoint for UptimeRobot and Render warm pings."""
+
+    http_method_names = ["get", "head", "options"]
+
+    def get(self, request):
+        return JsonResponse(
+            {"status": "ok"},
+            status=200,
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+
+    def head(self, request):
+        resp = JsonResponse(
+            {"status": "ok"},
+            status=200,
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+        resp.content = b""
+        return resp
+
+
 class HealthCheckView(APIView):
     """Public health check reporting backend readiness and auth mode."""
 

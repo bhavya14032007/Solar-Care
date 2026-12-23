@@ -40,6 +40,20 @@ class AuthenticationAndRoleTests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data["status"], "ok")
 
+    def test_root_uptime_health_endpoint_get_and_head_without_auth(self):
+        with self.assertNumQueries(0):
+            get_resp = self.client.get(reverse("root-health"))
+        self.assertEqual(get_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(get_resp.json(), {"status": "ok"})
+
+        with self.assertNumQueries(0):
+            head_resp = self.client.head(reverse("root-health"))
+        self.assertEqual(head_resp.status_code, status.HTTP_200_OK)
+
+        noslash_resp = self.client.get("/health")
+        self.assertEqual(noslash_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(noslash_resp.json(), {"status": "ok"})
+
     def test_dev_register_login_and_role_isolation(self):
         reg_resp = self.client.post(
             reverse("auth-dev-register"),
